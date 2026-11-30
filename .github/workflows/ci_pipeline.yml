@@ -1,0 +1,255 @@
+name: MoSPI APIx — Hardened CI/CD & DevSecOps Pipeline
+
+on:
+  push:
+    branches: [ main, scraper, "infra/**" ]
+  pull_request:
+    types: [ opened, synchronize, reopened, closed ]
+    branches: [ main, scraper, "infra/**" ]
+  workflow_dispatch:
+    inputs:
+      push_to_ecr:
+        description: "Build, Smoke-Test & Push Image to AWS ECR"
+        required: false
+        default: "true"
+
+# EDGE CASE 1: Cancel older in-progress runs on the same branch to prevent race conditions
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Default least-privilege permissions (write/id-token granted only per job)
+permissions:
+  contents: read
+
+jobs:
+  # ============================================================
+  # JOB 1: Secret Leak Gate, Judge Unit Tests & Real 6-OTA AST Audit
+  # ============================================================
+  security-and-unit-tests:
+    name: "1. Secret Gate, Judge Tests & 6-OTA AST Audit"
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # EDGE CASE 2: Prevent accidental commit of Tailscale keys, AWS keys, .tfstate, or >50MB binaries
+      - name: Scan for Leaked Secrets, .tfstate & Large Binaries
+        run: |
+          echo "[*] Checking for tracked .tfstate or .pem files..."
+          if git ls-files | grep -E '\.(tfstate|tfstate\.backup|pem)$'; then
+            echo "[!] FAIL: Terraform state or .pem key file is tracked in Git!"
+            exit 1
+          fi
+
+          echo "[*] Checking for files > 50MB..."
+          LARGE_FILES=$(find . -path ./.git -prune -o -type f -size +50M -print)
+          if [ -n "$LARGE_FILES" ]; then
+            echo "[!] FAIL: Large binary file (>50MB) detected: $LARGE_FILES"
+            exit 1
+          fi
+
+          echo "[*] Scanning Terraform, Scraper & Workflow files for hardcoded Tailscale, Nvidia, or AWS keys..."
+          if grep -rnE '(tskey-auth-[A-Za-z0-9]+|AKIA[0-9A-Z]{16}|gsk_[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,})' infra/ infra-compute/ scraper-code/common/ .github/; then
+            echo "[!] FAIL: Hardcoded secret key found in code!"
+            exit 1
+          fi
+          echo "[+] Secret & bloat scan passed!"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Judge (rules.py) & AST Guard (patch_validator.py) Unit Tests
+        run: python3 scraper-code/tests/test_guards.py
+
+      # EDGE CASE 3: Verify AST compilation, core modules, and any present OTA scrapers
+      - name: Audit Core DevSecOps Modules & Lambda Helper
+        run: |
+          python3 - << 'PYEOF'
+          import ast, os, sys
+          sys.path.insert(0, "scraper-code")
+          from common import rules
+          from common.patch_validator import validate_candidate_ast
+
+          core_files = [
+              "scraper-code/common/rules.py",
+              "scraper-code/common/orchestrator_core.py",
+              "scraper-code/common/patch_validator.py",
+              "scraper-code/master_worker.py",
+              "infra-compute/lambda_helper.py",
+          ]
+          for f in core_files:
+              ast.parse(open(f, encoding="utf-8").read(), filename=f)
+              print(f"[+] Syntax OK: {f}")
+
+          ota_scripts = [
+              "scraper-code/goibibo/goibibo.py",
+              "scraper-code/easemytrip/easemytrip.py",
+              "scraper-code/ixigo/ixigo.py",
+              "scraper-code/cleartrip/cleartrip.py",
+              "scraper-code/yatra/yatra.py",
+              "scraper-code/mmt/mmt_v3/mmt.py",
+          ]
+          present_otas = [s for s in ota_scripts if os.path.exists(s)]
+          if present_otas:
+              for s in present_otas:
+                  code = open(s, encoding="utf-8").read()
+                  ast.parse(code, filename=s)
+                  r_lines = rules.rules_lines(code)
+                  assert len(r_lines) > 0, f"{s} does not call common.rules!"
+                  ok, reason = validate_candidate_ast(code, code)
+                  assert ok, f"Baseline AST check failed on {s}: {reason}"
+                  print(f"[+] Real OTA Verified ({len(r_lines)} rules hooks): {s}")
+          else:
+              print("[*] Proprietary OTA DOM scraper modules omitted in public DevOps showcase — core AST & Judge modules verified.")
+          PYEOF
+
+  # ============================================================
+  # JOB 2: Offline Terraform Validation (infra/core & infra-compute)
+  # ============================================================
+  terraform-validate:
+    name: "2. Offline Terraform Validation"
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+
+      - name: Validate Dev-A Core Infrastructure (infra/core)
+        working-directory: infra/core
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      - name: Validate Dev-B Compute & Orchestration (infra-compute)
+        working-directory: infra-compute
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+  # ============================================================
+  # JOB 3: Docker Buildx, In-Container Smoke Test & ECR Push
+  # ============================================================
+  build-smoke-test-and-push:
+    name: "3. Build, Smoke-Test & Push to ECR (Manual Dispatch)"
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.push_to_ecr == 'true'
+    needs: [security-and-unit-tests, terraform-validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx (with GitHub Actions Layer Cache)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Image with BuildKit GHA Cache
+        uses: docker/build-push-action@v5
+        with:
+          context: ./scraper-code
+          platforms: linux/amd64
+          load: true
+          tags: apix-scraper-worker:smoke-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # EDGE CASE 4: Smoke-test the built container BEFORE pushing to ECR!
+      # Catches missing OS binaries (like xauth, xvfb-run, google-chrome, nc) and verifies baked_hashes.json
+      - name: In-Container Smoke Test (Chrome, Xvfb, xauth, Baked Hashes)
+        run: |
+          docker run --rm --entrypoint /bin/sh apix-scraper-worker:smoke-test -c '
+            set -e
+            echo "[*] Verifying OS binaries inside container..."
+            google-chrome --version
+            which xvfb-run
+            which xauth
+            which nc
+            echo "[*] Verifying /app/baked_hashes.json has all 6 OTAs..."
+            python3 -c "
+          import json
+          h = json.load(open(\"/app/baked_hashes.json\"))
+          assert len(h) == 6, f\"Expected 6 baked hashes, got {len(h)}\"
+          print(\"[+] Verified 6 baked hashes:\", list(h.keys()))
+          import master_worker
+          from common import rules, orchestrator_core, patch_validator
+          print(\"[+] All Python modules imported cleanly!\")
+          "
+          '
+
+      - name: Configure AWS Credentials via Keyless OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/mospi-github-oidc-role
+          aws-region: ap-south-1
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag (Immutable Git SHA + latest) & Push to ECR
+        env:
+          ECR_REPO: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/apix-scraper-worker
+          SHA_TAG: sha-${{ github.sha }}
+        run: |
+          docker tag apix-scraper-worker:smoke-test $ECR_REPO:$SHA_TAG
+          docker tag apix-scraper-worker:smoke-test $ECR_REPO:latest
+          docker push $ECR_REPO:$SHA_TAG
+          docker push $ECR_REPO:latest
+
+  # ============================================================
+  # JOB 4: Zombie Patch Killer — Sync Rejected AI Healer PR to S3 status.json
+  # ============================================================
+  sync-rejected-ai-patch:
+    name: "4. Mark Rejected AI Healer PR in S3 status.json"
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == false &&
+      startsWith(github.head_ref, 'auto-heal/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Configure AWS Credentials via Keyless OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/mospi-github-oidc-role
+          aws-region: ap-south-1
+
+      - name: Write status=rejected to S3 code-patches/<ota>/status.json
+        env:
+          BRANCH_NAME: ${{ github.head_ref }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          # Branch format: auto-heal/<ota>-<timestamp>
+          OTA=$(echo "$BRANCH_NAME" | sed -E 's|^auto-heal/([a-z]+).*|\1|')
+          echo "[*] AI Healer PR #$PR_NUM for OTA '$OTA' was CLOSED without merging."
+          cat << JSONEOF > /tmp/status.json
+          {
+            "ota": "$OTA",
+            "status": "rejected",
+            "pr_number": "$PR_NUM",
+            "rejected_by": "$ACTOR"
+          }
+          JSONEOF
+          aws s3 cp /tmp/status.json s3://mospi-apix-data-123456789012/code-patches/$OTA/status.json --region ap-south-1
+          echo "[+] Marked s3://mospi-apix-data-123456789012/code-patches/$OTA/status.json as REJECTED!"
