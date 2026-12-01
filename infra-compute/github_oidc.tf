@@ -8,8 +8,6 @@ variable "github_repo" {
   default     = "harshitagrawal01/MoSPI-APIx"
 }
 
-data "aws_caller_identity" "current" {}
-
 # 1. Register GitHub Actions as a trusted OIDC Identity Provider in AWS IAM
 resource "aws_iam_openid_connect_provider" "github_actions" {
   url             = "https://token.actions.githubusercontent.com"
