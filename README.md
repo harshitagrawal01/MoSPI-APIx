@@ -147,7 +147,8 @@ MoSPI-APIx/
 ├── .github/workflows/
 │   └── ci_pipeline.yml              # 4-Job CI/CD: Secret Gate & Tests, Terraform Validate, Manual ECR Push, Rejected PR Sync
 ├── infra/core/                      # Layer 1 Terraform: Zero-NAT VPC, Public Subnets, Zero-Inbound SG, S3 Gateway Endpoint, ECR, IAM
-├── infra-compute/                   # Layer 2 Terraform: ECS Fargate Spot, Tailscale Sidecar Task Def, Step Functions, EventBridge, SNS
+├── infra-compute/                   # Layer 2 Terraform: ECS Fargate Spot, Tailscale Sidecar, Step Functions, EventBridge, SNS
+│   ├── github_oidc.tf               # Keyless GitHub Actions OIDC Provider & Least-Privilege IAM Role (ECR Push + status.json)
 │   └── lambda_helper.py             # Dynamic Exit-Node Allocator, Watchdog Resume Filter & S3 CSV Auditor
 ├── scraper-code/
 │   ├── Dockerfile                   # Python 3.11 + Google Chrome + Playwright + Xvfb + Baked SHA-256 Hashes
