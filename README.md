@@ -29,7 +29,7 @@ flowchart TD
     MapState --> T2
     MapState --> T3
 
-    subgraph SelfHeal["LLM Self-Healing & AST Sandbox"]
+    subgraph SelfHeal["LLM Self-Healing & AST Validation"]
         direction LR
         Healer["Selector Break -> DeepSeek LLM\n(60m Budget, Stripped IAM Creds)"] --> AST{"Python AST Allowlist\n(patch_validator.py)"}
         AST -->|"Disallowed Op"| Drop["Block & Discard"]
@@ -61,7 +61,7 @@ flowchart TD
 In my previous AWS project (`MediConnect`), an idle NAT Gateway and EKS control plane burned through my credits fast. For this batch pipeline, I ran Fargate Spot tasks (`4:1` Spot-to-On-Demand) inside public subnets locked down with a zero-inbound security group (`ingress = []`), and routed S3 traffic over a free S3 Gateway VPC Endpoint. If AWS reclaims a Spot task mid-run, `master_worker.py` catches `SIGTERM` inside the 120-second `stopTimeout` window and flushes partial CSVs and logs to S3. Terraform state is split into `core/terraform.tfstate` and `compute/terraform.tfstate` so two people can apply independently without lock conflicts.
 
 ### 2. Why Tailscale had to run as a userspace SOCKS5 sidecar (`fargate.tf` & `master_worker.py`)
-We only fetch publicly visible fare quotes at a low, fixed rate (30 searches per portal per day with pauses between routes), but Indian travel portals routinely time out or return empty pages to AWS datacenter IPs. Routing those jobs through three team members' 5G Android phones over Tailscale fixed that without paying for proxy vendors.
+We only fetch publicly visible fare quotes at a low, fixed rate (30 searches per portal per day with pauses between routes), but Indian travel portals routinely time out or return empty pages to AWS datacenter IPs. Routing those jobs through three team members' 5G Android phones over Tailscale fixed that without paying for proxy vendors. This was built as a hackathon prototype; before any production deployment, I would review each portal's Terms of Service and `robots.txt`.
 
 **What broke on Fargate:** Normal WireGuard/Tailscale needs `CAP_NET_ADMIN` and `/dev/net/tun`, which AWS Fargate blocks. The fix was running `tailscale-sidecar` in userspace mode (`--tun=userspace-networking --socks5-server=localhost:1055`) in the same task namespace, with `scraper-container` waiting on `dependsOn: HEALTHY` and `nc -z 127.0.0.1 1055`.
 
@@ -72,16 +72,17 @@ We only fetch publicly visible fare quotes at a low, fixed rate (30 searches per
 
 **Timezone bug we caught live:** At 1:40 AM IST, the audit Lambda flagged all 6 CSVs as missing because the Lambda used IST (`2026-11-25`) while the container uploaded under UTC (`2026-11-24`). Switching `master_worker.py` to IST and adding `<HH-MM-SS>` timestamps to filenames fixed both the mismatch and prevented repeated manual runs from overwriting earlier files.
 
-### 4. Sandboxing AI-generated DOM patches (`patch_validator.py`, `github_oidc.tf`, `ci_pipeline.yml`)
-When a site changes its HTML, the self-healer asks an LLM for a small patch. Running LLM output inside an AWS container is risky, so I put four guardrails around it:
+### 4. Validating AI-generated DOM patches (`patch_validator.py` & `master_worker.py`)
+When a site changes its HTML, the self-healer asks an LLM for a small patch. Running LLM output inside an AWS container is risky, so I put three guardrails around it:
 - **AST allowlist (`common/patch_validator.py`):** Diffs `ast.dump()` against the baseline file and rejects new imports, altered `open()` arguments, `__import__`, `eval`/`exec`, `subprocess`, or `os.environ` access.
 - **Baked SHA-256 hashes (`Dockerfile`):** Build time writes `/app/baked_hashes.json` so stale S3 patches from older images are ignored on boot.
 - **Stripped IAM credentials (`master_worker.py`):** Strips `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` before spawning the child scraper, and the task role explicitly denies writes to `*/status.json`.
-- **4-Job GitHub Actions CI/CD (`.github/workflows/ci_pipeline.yml`) + Keyless OIDC (`infra-compute/github_oidc.tf`):**
-  - **Job 1:** Secret/bloat scan, 8 unit tests, and core AST check.
-  - **Job 2:** Offline `terraform validate` for `infra/core` and `infra-compute`.
-  - **Job 3:** Manual-dispatch Docker Buildx build, in-container smoke test (`google-chrome`, `xvfb-run`, `xauth`, `baked_hashes.json`), and keyless OIDC push to ECR.
-  - **Job 4:** Writes `status=rejected` to S3 `status.json` whenever a reviewer closes an unmerged `auto-heal/*` PR.
+
+### 5. 4-Job GitHub Actions CI/CD & Keyless OIDC (`.github/workflows/ci_pipeline.yml` & `infra-compute/github_oidc.tf`)
+- **Job 1:** Secret/bloat scan, 8 unit tests, and core AST check.
+- **Job 2:** Offline `terraform validate` for `infra/core` and `infra-compute`.
+- **Job 3:** Manual-dispatch Docker Buildx build, in-container smoke test (`google-chrome`, `xvfb-run`, `xauth`, `baked_hashes.json`), and keyless OIDC push to ECR.
+- **Job 4:** Writes `status=rejected` to S3 `status.json` whenever a reviewer closes an unmerged `auto-heal/*` PR so rejected patches never load on boot.
 
 ---
 
