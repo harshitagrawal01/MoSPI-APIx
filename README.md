@@ -1,16 +1,16 @@
-# MoSPI-APIx — Cloud Infrastructure & DevSecOps Pipeline
+# MoSPI-APIx (Cloud & DevSecOps Layer)
 
 [![CI/CD Pipeline](https://github.com/harshitagrawal01/MoSPI-APIx/actions/workflows/ci_pipeline.yml/badge.svg)](https://github.com/harshitagrawal01/MoSPI-APIx/actions/workflows/ci_pipeline.yml)
 
-This repository contains the cloud infrastructure, container runtime, orchestration, and security tooling I built for our 6-member **Smart India Hackathon 2026** team project (`MoSPI-APIx` — a daily airfare price-index ingestion pipeline).
+This repo holds the AWS infrastructure, container setup, orchestration, and security tooling I built for our 6-member **Smart India Hackathon 2026** team project (`MoSPI-APIx` — a daily airfare price-index ingestion pipeline).
 
-**My Role:** I owned the end-to-end **AWS compute, containerization, residential egress networking, Step Functions orchestration, AST patch sandboxing, and CI/CD pipeline** (`infra-compute/`, `scraper-code/Dockerfile`, `master_worker.py`, `patch_validator.py`, `test_guards.py`, and `.github/workflows/ci_pipeline.yml`). A teammate provisioned the base VPC/IAM layer (`infra/core/`), and the rest of the team built the site-specific scrapers and downstream index dashboard.
+**My role:** I owned the full compute, containerization, residential egress networking, Step Functions orchestration, AST patch validator, and CI/CD pipeline (`infra-compute/`, `scraper-code/Dockerfile`, `master_worker.py`, `patch_validator.py`, `test_guards.py`, and `.github/workflows/ci_pipeline.yml`). A teammate set up the base VPC and IAM layer (`infra/core/`), and the rest of the team wrote the site-specific scrapers and the index dashboard.
 
-> *Scope Note: Proprietary site-specific DOM scrapers and raw CSV datasets are omitted from this public repo. All AWS account IDs, emails, and device IPs have been sanitized to RFC-6598 / example placeholders (`123456789012`, `100.64.0.10–12`), and the security guards, unit tests, and Lambda allocator can be run locally in 30 seconds below.*
+> **Scope note:** The team's site-specific DOM scrapers and scraped CSVs are not in this public repo. AWS account IDs, emails, and device IPs are replaced with placeholders (`123456789012`, `100.64.0.10–12`), and you can run the unit tests, AST exploit check, and Lambda allocator locally in 30 seconds below.
 
 ---
 
-## System Architecture
+## How it works
 
 ```mermaid
 flowchart TD
@@ -29,7 +29,7 @@ flowchart TD
     MapState --> T2
     MapState --> T3
 
-    subgraph SelfHeal["LLM Self-Healing & DevSecOps Sandbox"]
+    subgraph SelfHeal["LLM Self-Healing & AST Sandbox"]
         direction LR
         Healer["Selector Break -> DeepSeek LLM\n(60m Budget, Stripped IAM Creds)"] --> AST{"Python AST Allowlist\n(patch_validator.py)"}
         AST -->|"Disallowed Op"| Drop["Block & Discard"]
@@ -55,111 +55,92 @@ flowchart TD
 
 ---
 
-## Key Engineering Decisions & Trade-Offs
+## Problems I ran into and how I solved them
 
-### 1. Cutting Cloud Costs by Dropping the NAT Gateway (`infra/core/` & `infra-compute/`)
-In an earlier AWS project, leaving a NAT Gateway running cost over `$33/month` even when idle. Here, we placed Fargate tasks in public subnets locked down with a **zero-inbound security group (`ingress = []`)** and routed all S3 uploads through a **free S3 Gateway VPC Endpoint**. Compute runs on **Fargate Spot (`4:1` Spot-to-On-Demand ratio)** at `2 vCPU / 8 GB RAM`, with `stopTimeout = 120s` and a Python `SIGTERM` handler in `master_worker.py` that flushes partial CSVs and logs to S3 if AWS reclaims a Spot task mid-run. Terraform state is split into `core/terraform.tfstate` and `compute/terraform.tfstate` in S3 so two people never collide on state locks.
+### 1. Skipping the `$33/month` NAT Gateway (`infra/core/` & `infra-compute/`)
+In my previous AWS project (`MediConnect`), an idle NAT Gateway and EKS control plane burned through my credits fast. For this batch pipeline, I ran Fargate Spot tasks (`4:1` Spot-to-On-Demand) inside public subnets locked down with a zero-inbound security group (`ingress = []`), and routed S3 traffic over a free S3 Gateway VPC Endpoint. If AWS reclaims a Spot task mid-run, `master_worker.py` catches `SIGTERM` inside the 120-second `stopTimeout` window and flushes partial CSVs and logs to S3. Terraform state is split into `core/terraform.tfstate` and `compute/terraform.tfstate` so two people can apply independently without lock conflicts.
 
-### 2. Userspace Tailscale SOCKS5 Residential Egress Mesh (`fargate.tf` & `master_worker.py`)
-- **Why residential egress was needed:** Our pipeline only collects publicly visible airfare quotes for a hackathon price-index prototype at a strict, low rate limit (30 searches per portal per day with randomized inter-route pauses). However, Indian travel portals routinely drop or serve empty pages to AWS datacenter ASNs. Routing our low-volume jobs through our own team members' 5G Android devices over Tailscale gave us reliable, clean responses without paid proxy vendors.
-- **Why userspace SOCKS5 (`127.0.0.1:1055`):** AWS Fargate strips `CAP_NET_ADMIN` and `/dev/net/tun`, so standard kernel WireGuard VPNs fail at startup. Running `tailscale-sidecar` in userspace mode (`--tun=userspace-networking --socks5-server=localhost:1055`) inside the same `awsvpc` task namespace lets `scraper-container` (`dependsOn: HEALTHY`) route Chrome through localhost without root privileges.
-- **Fail-closed egress check:** Before touching any portal, `master_worker.py` launches Chrome via `socks5://127.0.0.1:1055` to check `https://ipinfo.io/json`. If the exit ASN still belongs to a cloud datacenter (`Amazon`, `AWS`, `Google`, `Microsoft`, etc.) after 5 handshake retries, the container aborts immediately.
+### 2. Why Tailscale had to run as a userspace SOCKS5 sidecar (`fargate.tf` & `master_worker.py`)
+We only fetch publicly visible fare quotes at a low, fixed rate (30 searches per portal per day with pauses between routes), but Indian travel portals routinely time out or return empty pages to AWS datacenter IPs. Routing those jobs through three team members' 5G Android phones over Tailscale fixed that without paying for proxy vendors.
 
-### 3. Step Functions Orchestration & Fault Isolation (`orchestration.tf` & `lambda_helper.py`)
-- **Dynamic concurrency:** `lambda_helper.py` reads `PHONE_IPS`, sets `max_concurrency = len(phone_ips)`, and assigns all 6 portals round-robin across available 5G exit nodes. Adding a 4th phone scales concurrency automatically without editing the state machine.
-- **Fault isolation & watchdog:** Each `ecs:runTask.sync` iteration is wrapped in a `Catch` block with `ResultPath = "$.task_result"` so a failure in one portal never aborts the other five. A `6:00 AM IST` watchdog (`"resume_only": true`) retries only missing portals, and each run writes IST-timestamped CSVs (`processed/<YYYY-MM-DD>/<ota>_<HH-MM-SS>.csv`) so repeated manual runs never overwrite earlier snapshots.
+**What broke on Fargate:** Normal WireGuard/Tailscale needs `CAP_NET_ADMIN` and `/dev/net/tun`, which AWS Fargate blocks. The fix was running `tailscale-sidecar` in userspace mode (`--tun=userspace-networking --socks5-server=localhost:1055`) in the same task namespace, with `scraper-container` waiting on `dependsOn: HEALTHY` and `nc -z 127.0.0.1 1055`.
 
-### 4. Sandboxing Autonomous LLM DOM Patches (`patch_validator.py`, `master_worker.py`, `ci_pipeline.yml`)
-When a portal changes its HTML selectors, our self-healer asks an LLM to propose a small patch. Running AI-generated code inside an AWS container is a serious RCE risk, so I built four layers of defense:
-1. **Python AST Allowlist (`common/patch_validator.py`):** Diffs `ast.dump()` node fingerprints against the baseline script and rejects any patch that introduces new imports, alters `open()` arguments, or touches `__import__`, `eval`, `exec`, `subprocess`, or `os.environ`.
-2. **Baked SHA-256 Pinning (`Dockerfile`):** Build time writes `/app/baked_hashes.json`. On boot, `master_worker.py` ignores any S3 patch whose `base_file_hash` does not match the current image.
-3. **IAM Credential Stripping (`master_worker.py`):** `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` is stripped from the child scraper process environment before spawning it, and the task IAM role explicitly denies writes to `*/status.json`.
-4. **4-Job GitHub Actions CI/CD (`.github/workflows/ci_pipeline.yml`):**
-   - **Job 1:** Secret/bloat scan, 8 unit tests, and core AST syntax audit.
-   - **Job 2:** Offline `terraform validate` across both `infra/core` and `infra-compute`.
-   - **Job 3:** Manual-dispatch Docker Buildx build with in-container smoke tests (`google-chrome`, `xvfb-run`, `xauth`, `baked_hashes.json`) and keyless OIDC push to ECR.
-   - **Job 4:** Closed-PR hook that writes `status=rejected` to S3 `status.json` whenever a reviewer closes an unmerged `auto-heal/*` PR.
+**Fail-closed check & cold-boot bug:** Before touching any portal, `master_worker.py` opens Chrome through `socks5://127.0.0.1:1055` and checks `https://ipinfo.io/json`. If the exit ASN is still a cloud datacenter (`Amazon`, `AWS`, `Google`, etc.), it aborts. In our first 3-phone run, one phone took 4 seconds to wake up its tunnel, so Attempt 1 saw the AWS IP and aborted immediately. I changed it to retry up to 5 times (5 seconds apart) before aborting.
+
+### 3. Step Functions orchestration and fault isolation (`orchestration.tf` & `lambda_helper.py`)
+`lambda_helper.py` reads `PHONE_IPS`, sets `max_concurrency = len(phone_ips)`, and assigns the 6 portals round-robin across the phones. Each `ecs:runTask.sync` call sits inside a `Catch` block with `ResultPath = "$.task_result"` so one failing portal never stops the other five.
+
+**Timezone bug we caught live:** At 1:40 AM IST, the audit Lambda flagged all 6 CSVs as missing because the Lambda used IST (`2026-11-25`) while the container uploaded under UTC (`2026-11-24`). Switching `master_worker.py` to IST and adding `<HH-MM-SS>` timestamps to filenames fixed both the mismatch and prevented repeated manual runs from overwriting earlier files.
+
+### 4. Sandboxing AI-generated DOM patches (`patch_validator.py`, `github_oidc.tf`, `ci_pipeline.yml`)
+When a site changes its HTML, the self-healer asks an LLM for a small patch. Running LLM output inside an AWS container is risky, so I put four guardrails around it:
+- **AST allowlist (`common/patch_validator.py`):** Diffs `ast.dump()` against the baseline file and rejects new imports, altered `open()` arguments, `__import__`, `eval`/`exec`, `subprocess`, or `os.environ` access.
+- **Baked SHA-256 hashes (`Dockerfile`):** Build time writes `/app/baked_hashes.json` so stale S3 patches from older images are ignored on boot.
+- **Stripped IAM credentials (`master_worker.py`):** Strips `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` before spawning the child scraper, and the task role explicitly denies writes to `*/status.json`.
+- **4-Job GitHub Actions CI/CD (`.github/workflows/ci_pipeline.yml`) + Keyless OIDC (`infra-compute/github_oidc.tf`):**
+  - **Job 1:** Secret/bloat scan, 8 unit tests, and core AST check.
+  - **Job 2:** Offline `terraform validate` for `infra/core` and `infra-compute`.
+  - **Job 3:** Manual-dispatch Docker Buildx build, in-container smoke test (`google-chrome`, `xvfb-run`, `xauth`, `baked_hashes.json`), and keyless OIDC push to ECR.
+  - **Job 4:** Writes `status=rejected` to S3 `status.json` whenever a reviewer closes an unmerged `auto-heal/*` PR.
 
 ---
 
-## ⚡ 30-Second Local Verification (No AWS Account Required)
-
-Clone the repo and run the unit tests, AST exploit demo, and 3-phone Lambda allocator locally — no AWS credentials or `pip install` needed:
+## Verify it locally in 30 seconds (no AWS account needed)
 
 ```bash
 git clone https://github.com/harshitagrawal01/MoSPI-APIx.git
 cd MoSPI-APIx
 ```
 
-### 1. Run the 8 Unit Tests (Fare Accounting Judge + AST Security Allowlist)
-```bash
-python3 scraper-code/tests/test_guards.py
-```
-*Verifies fare math checks, fake flight rejection, `open("/etc/passwd")` blocking, `__import__("os")` RCE blocking, and `os.environ` exfiltration blocking (`Ran 8 tests in 0.004s — OK`).*
-
-### 2. Run the Interactive AST Exploit & 3-Phone Lambda Allocator Demo
-```bash
-python3 scripts/demo_verify.py
-```
-*Runs on Windows, macOS, and Linux. Tests a safe CSS patch vs. a malicious RCE patch against `patch_validator.py`, then simulates `lambda_helper.py` allocating 6 portals across 3 exit nodes (`max_concurrency: 3`).*
-
-### 3. Offline Terraform Validation (Requires Terraform CLI)
-```bash
-(cd infra/core && terraform init -backend=false && terraform validate)
-(cd infra-compute && terraform init -backend=false && terraform validate)
-```
+1. **Run the 8 unit tests (fare accounting checks + AST security allowlist):**
+   ```bash
+   python3 scraper-code/tests/test_guards.py
+   ```
+2. **Run the AST exploit & 3-phone Lambda allocator demo (Windows, macOS, Linux):**
+   ```bash
+   python3 scripts/demo_verify.py
+   ```
+3. **Validate Terraform offline (requires Terraform CLI):**
+   ```bash
+   (cd infra/core && terraform init -backend=false && terraform validate)
+   (cd infra-compute && terraform init -backend=false && terraform validate)
+   ```
 
 ---
 
-## Live AWS Execution Proofs (`ap-south-1`, Sensitive IDs Redacted)
+## Live AWS execution screenshots (`ap-south-1`, IDs redacted)
 
-### 1. AWS Step Functions Execution Graph
-*Full end-to-end succeeded run: `AllocatePhones` -> `RunAllOTAs` (Dynamic Map + `Catch`) -> `AuditS3AndAlert`.*
+**Step Functions** — full succeeded run (`AllocatePhones` -> `RunAllOTAs` -> `AuditS3AndAlert`):
 ![AWS Step Functions Graph](docs/screenshots/01-step-functions-graph.png)
 
-### 2. Tailscale 3-Phone Residential Egress Mesh
-*Three Android 5G devices connected as `Exit Node` peers (`Expiry disabled`) routing Fargate tasks over Indian 5G carriers.*
+**Tailscale** — 3 Android 5G exit nodes online:
 ![Tailscale 3-Phone 5G Mesh](docs/screenshots/02-tailscale-5g-mesh.png)
 
-### 3. CloudWatch Logs — Sidecar Handshake, 5G ASN Check & 30-Route Start
-*Container waits on `127.0.0.1:1055`, confirms Chrome exits via `Reliance Jio` (`Country=IN`), checks S3 patch metadata, and starts the 30-route run.*
+**CloudWatch (boot)** — port `1055` up, Chrome verified on Reliance Jio (`Country=IN`), starting 30 routes:
 ![CloudWatch 5G Verified](docs/screenshots/03-cloudwatch-5g-verified.jpg)
 
-### 4. CloudWatch Logs — Exit Code `0` & Automated S3 Flush
-*Completed 30-route run uploading the final CSV and execution log to S3 via the VPC Gateway Endpoint.*
+**CloudWatch (finish)** — exit code `0` and CSV/log uploaded to S3:
 ![CloudWatch S3 Flush](docs/screenshots/04-cloudwatch-s3-flush.jpg)
 
-### 5. S3 Data Lake Layout (`processed/`, `logs/`, `backup/`)
+**S3 Data Lake** — separated into `processed/`, `logs/`, and `backup/`:
 ![S3 Data Lake Root](docs/screenshots/05-s3-data-lake-root.jpg)
 
-### 6. Multi-OTA 30-Route CSV Outputs in S3 (`processed/2026-11-27/`)
+**S3 Outputs** — 30-route CSVs landed under `processed/2026-11-27/`:
 ![S3 Processed 30-Route CSVs](docs/screenshots/06-s3-processed-30routes.jpg)
 
-### 7. GitHub Actions 4-Job CI/CD Pipeline (Passing in 31s)
+**GitHub Actions** — secret gate, unit tests, AST audit, and Terraform validation passing in 31s:
 ![GitHub Actions CI/CD Green](docs/screenshots/07-github-actions-green.png)
 
 ---
 
-## Repository Structure
+## Repo layout
 
 ```text
 MoSPI-APIx/
-├── .github/workflows/
-│   └── ci_pipeline.yml              # 4-Job CI/CD: Secret Gate & Tests, Terraform Validate, Manual ECR Push, Rejected PR Sync
-├── infra/core/                      # Layer 1 Terraform: Zero-NAT VPC, Public Subnets, Zero-Inbound SG, S3 Gateway Endpoint, ECR, IAM
-├── infra-compute/                   # Layer 2 Terraform: ECS Fargate Spot, Tailscale Sidecar, Step Functions, EventBridge, SNS
-│   ├── github_oidc.tf               # Keyless GitHub Actions OIDC Provider & Least-Privilege IAM Role (ECR Push + status.json)
-│   └── lambda_helper.py             # Dynamic Exit-Node Allocator, Watchdog Resume Filter & S3 CSV Auditor
-├── scraper-code/
-│   ├── Dockerfile                   # Python 3.11 + Google Chrome + Playwright + Xvfb + Baked SHA-256 Hashes
-│   ├── master_worker.py             # Fail-Closed 5G Check, S3 Patch Pull, IAM Credential Stripping, SIGTERM Trap & S3 Flush
-│   ├── common/
-│   │   ├── patch_validator.py       # Deterministic Python AST (ast.dump) Security Allowlist
-│   │   ├── rules.py                 # Immutable Fare Accounting Judge & Route-Window Target Generator
-│   │   └── orchestrator_core.py     # Self-Healing Loop with 60-Min Time Budget & AST Gate
-│   └── tests/
-│       └── test_guards.py           # 8 Unit Tests for rules.py & patch_validator.py
-├── scripts/
-│   └── demo_verify.py               # Cross-platform local AST exploit & 3-phone Lambda allocator demo
-└── docs/screenshots/                # 7 Redacted AWS, Tailscale & GitHub Actions Production Proofs
+├── .github/workflows/ci_pipeline.yml  # 4-Job CI/CD pipeline
+├── infra/core/                        # Layer 1 Terraform: VPC, Zero-Inbound SG, S3 Endpoint, ECR, IAM
+├── infra-compute/                     # Layer 2 Terraform: Fargate Spot, Sidecar, Step Functions, OIDC, Lambda
+├── scraper-code/                      # Dockerfile, master_worker.py, AST guard, rules judge, 8 unit tests
+├── scripts/demo_verify.py             # Local AST exploit + 3-phone Lambda allocator demo
+└── docs/screenshots/                  # Redacted AWS, Tailscale, and GitHub Actions screenshots
 ```
